@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 20
     # Scheduled and manual runs must publish from the default branch only.
     if: github.ref_name == github.event.repository.default_branch
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -77,10 +79,12 @@ jobs:
           rm -f "$key_file"
 
       - name: Commit only when the list changed
+        id: commit
         run: |
           set -euo pipefail
           if [ -z "$(git status --porcelain -- servers.txt servers.json metadata.json manifest.json manifest.sig)" ]; then
             echo "No server-list change; nothing to commit."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git config user.name "github-actions[bot]"
@@ -91,3 +95,17 @@ jobs:
           fi
           git commit -m "chore: refresh VPN Gate server list"
           git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish the changed dataset to SteadyLink
+    needs: refresh
+    if: needs.refresh.outputs.changed == 'true'
+    # The reusable workflow needs only read access; the SteadyLink write
+    # credential is a repository secret and never enters the repository.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-steadylink.yml
+    with:
+      mode: production
+    secrets: inherit

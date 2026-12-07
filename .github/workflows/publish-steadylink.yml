@@ -1,0 +1,117 @@
+name: Publish to SteadyLink
+
+# Production publication is deliberate, but it is also the last step of the
+# 30-minute refresh. The GitHub commit stays the audit trail; this workflow
+# replaces the stable SteadyLink assets with the exact committed bytes.
+#
+# There is exactly one scheduler in this repository: update-servers.yml. It
+# calls this workflow after a commit that actually changed the list. A manual
+# dispatch defaults to a dry run so an accidental click cannot publish.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run validates only; production replaces the stable assets"
+        type: choice
+        options:
+          - dry-run
+          - production
+        default: dry-run
+      generated_at:
+        description: "Manifest generation time in epoch milliseconds (blank = automatic)"
+        required: false
+        default: ""
+  workflow_call:
+    inputs:
+      mode:
+        description: "Publication mode"
+        type: string
+        required: false
+        default: production
+      generated_at:
+        description: "Manifest generation time in epoch milliseconds (blank = automatic)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish validated dataset
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One publication at a time. Queued runs wait instead of cancelling, so a
+    # half-verified replacement can never overlap another one.
+    concurrency:
+      group: ajx-vpn-steadylink-publish
+      cancel-in-progress: false
+    steps:
+      # A reusable workflow runs with the caller's commit SHA. After a refresh
+      # commit that SHA is one commit behind, so check out the default branch
+      # explicitly and publish the bytes that were just committed.
+      - name: Check out the default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch || github.ref_name }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run parser, generator and publisher tests
+        run: python -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Resolve publication mode
+        id: mode
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mode="${INPUT_MODE:-dry-run}"
+          case "$mode" in
+            dry-run|production) ;;
+            *)
+              echo "::error::unsupported publication mode: $mode"
+              exit 1
+              ;;
+          esac
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Check the SteadyLink credential
+        id: credential
+        env:
+          STEADYLINK_API_KEY: ${{ secrets.STEADYLINK_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${STEADYLINK_API_KEY:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=SteadyLink credential missing::STEADYLINK_API_KEY is not configured. Production publication is skipped; the previous valid assets stay live."
+          fi
+
+      - name: Validate and render the manifest (dry run)
+        if: ${{ steps.mode.outputs.mode == 'dry-run' }}
+        run: python scripts/publish_steadylink.py --root . --dry-run
+
+      - name: Publish and verify the stable links
+        if: ${{ steps.mode.outputs.mode == 'production' && steps.credential.outputs.configured == 'true' }}
+        env:
+          STEADYLINK_API_KEY: ${{ secrets.STEADYLINK_API_KEY }}
+          GENERATED_AT: ${{ inputs.generated_at }}
+        run: |
+          set -euo pipefail
+          args=(--root .)
+          if [ -n "${GENERATED_AT:-}" ]; then
+            args+=(--generated-at "$GENERATED_AT")
+          fi
+          python scripts/publish_steadylink.py "${args[@]}"
+
+      - name: Report a skipped production publication
+        if: ${{ steps.mode.outputs.mode == 'production' && steps.credential.outputs.configured != 'true' }}
+        run: |
+          echo "::notice title=SteadyLink publication skipped::Configure the repository secret STEADYLINK_API_KEY to enable automatic publication."

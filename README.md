@@ -10,9 +10,16 @@ server list.
   `workflow_dispatch`
 - **Published files:** `servers.txt` (primary, format v2), `servers.json`
   (compatibility mirror), `metadata.json` (counts and provenance)
-- **No secrets:** the repository contains no credentials, tokens, private keys,
-  or user data. GitHub Actions uses the automatically provided `GITHUB_TOKEN`
-  with `contents: write` only.
+- **No secrets in the repository:** the repository contains no credentials,
+  tokens, private keys, or user data. GitHub Actions uses the automatically
+  provided `GITHUB_TOKEN` with `contents: write` only. The SteadyLink write key
+  is supplied to the publish workflow through the repository secret
+  `STEADYLINK_API_KEY`, or locally from
+  `%LOCALAPPDATA%\AJX\steadylink\api.key`; it is never committed or printed.
+- **SteadyLink publication:** `update-servers.yml` is the only scheduled
+  workflow. After a refresh commits changed bytes it calls
+  `publish-steadylink.yml`; a manual dispatch of that workflow defaults to a
+  dry run and never touches production assets.
 
 ## Files
 
@@ -24,9 +31,10 @@ server list.
 | `scripts/fetch_servers.py` | Downloads the official feed over verified HTTPS |
 | `scripts/validate_servers.py` | Parses, normalizes, deduplicates and validates records |
 | `scripts/generate_server_list.py` | Writes the three published files, only when content changed |
+| `scripts/publish_steadylink.py` | Validates and publishes the dataset to the SteadyLink stable links |
 | `scripts/test_server_list.py` | Standard-library unit tests for the pipeline |
 | `.github/workflows/update-servers.yml` | Scheduled/manual refresh workflow |
-| `FIREBASE_HOSTING.md` | Account setup, deployment gate and live checks for the Firebase mirror |
+| `.github/workflows/publish-steadylink.yml` | Manual publication to the production SteadyLink assets |
 
 ## servers.txt format (format version 2)
 
@@ -151,6 +159,38 @@ valid"; actual connectivity is decided by the Android engine.
   in place.
 - Concurrency protection prevents overlapping refreshes.
 
+## Automatic SteadyLink publication
+
+There is one scheduler (`*/30 * * * *` in `update-servers.yml`). The refresh
+job reports whether it committed new bytes. Only then does the `publish` job
+call `publish-steadylink.yml`, which:
+
+1. re-runs the full standard-library test suite;
+2. validates `servers.txt`, `servers.json`, `manifest.json` and `metadata.json`
+   against each other;
+3. reads the live manifest over HTTPS and refuses to publish a dataset whose
+   generation time is older than the live manifest;
+4. compares the new payload hashes with the current SteadyLink revisions and
+   reports `RESULT=NO_CHANGE` without uploading when they already match;
+5. otherwise uploads TXT and JSON first, verifies the full CDN bytes and
+   SHA-256, then uploads the manifest that describes exactly those bytes;
+6. verifies every public URL again, including the `ETag` and conditional GET.
+
+The publish workflow requires the repository secret `STEADYLINK_API_KEY`. If
+the secret is missing it prints a warning, skips publication, and leaves the
+previous valid revisions live. It never guesses or logs a credential.
+
+A manual `workflow_dispatch` defaults to `mode: dry-run`, which validates the
+committed dataset and renders the manifest without reading a credential or
+touching production. `mode: production` is an explicit operator choice. The
+publisher also supports `--dry-run`, `--rollback ASSET_ID:VERSION` and
+`--generated-at` for controlled recovery.
+
+GitHub's scheduled runs are best-effort and can be delayed during busy
+periods. The Android client never treats the 30-minute cadence as a
+guarantee; it keeps its Room cache and its last known list when a refresh
+fails.
+
 ## Local usage
 
 ```bash
@@ -159,44 +199,56 @@ python scripts/fetch_servers.py --output /tmp/vpngate.csv
 python scripts/generate_server_list.py --root . --raw /tmp/vpngate.csv
 # Rebuild servers.txt + metadata.json after a format change, without the feed:
 python scripts/generate_server_list.py --root . --from-json
+# Validate and render the manifest without a credential or network write:
+python scripts/publish_steadylink.py --root . --dry-run
 ```
 
 Python 3.11+ is required. The scripts use only the standard library.
 
 ## Android consumption
 
-The Android client uses `servers.txt` as its primary endpoint and keeps
-`servers.json` as a compatibility fallback:
+Production Android builds download the list only from SteadyLink stable links.
+GitHub remains the source repository and audit trail, and it is still used for
+app development and releases, but it is **not** a runtime server-list endpoint.
+
+SteadyLink keeps one permanent asset ID per file and serves the newest clean
+revision at that URL:
 
 ```
-https://raw.githubusercontent.com/atajanofficial/ajx-vpn-server-list/main/servers.txt
-https://raw.githubusercontent.com/atajanofficial/ajx-vpn-server-list/main/servers.json
+https://cdn.steadylink.io/a/34f842d5-4559-4c19-8aad-81222e6af7dc   (TXT)
+https://cdn.steadylink.io/a/7d7b118e-dcec-4b4f-974b-c1c8a09fd39b   (JSON fallback)
+https://cdn.steadylink.io/a/75084f76-b254-4a5b-8ffd-3d5a2ad6641f   (manifest)
 ```
 
-A jsDelivr mirror of the same committed files can be configured as a secondary
-fallback:
+The manifest uses the asset ID as each entry name because the Android provider
+derives the name from the last path segment of the stable URL. It is generated
+from the validated bytes by `scripts/publish_steadylink.py`; the canonical
+`manifest.json` in this repository continues to use `servers.txt` and
+`servers.json` for the GitHub-hosted audit copy.
 
-```
-https://cdn.jsdelivr.net/gh/atajanofficial/ajx-vpn-server-list@main/servers.txt
-https://cdn.jsdelivr.net/gh/atajanofficial/ajx-vpn-server-list@main/servers.json
-```
+The Android build reads `github.servers.steadylink.url`,
+`github.servers.steadylink.manifest.url` and `github.servers.fallbackUrls` from
+`local.properties`. The client only accepts HTTPS URLs on an explicit host
+allowlist, disables redirects, and keeps its Room cache when every endpoint
+fails. Both configured list URLs share `cdn.steadylink.io`, so the JSON asset is
+a format fallback, not an independent network path.
 
-The Android build reads `github.servers.txt.url`, `github.servers.json.url` and
-`github.servers.fallbackUrls` from `local.properties`. The client only accepts
-HTTPS URLs on an explicit host allowlist, disables redirects, and keeps its Room
-cache when every endpoint fails.
-
-`raw.githubusercontent.com` caches responses for a few minutes after a refresh,
-so a client may briefly see the previous list; the `ETag` changes when the
-content does. Each endpoint is tracked with its own `ETag` / `Last-Modified`
+`cdn.steadylink.io` serves `Cache-Control: no-cache, must-revalidate` and an
+`ETag` equal to the payload SHA-256, so replacing bytes is visible on the next
+conditional request; a client may still see the previous revision for a few
+minutes while edge caches catch up. Each endpoint is tracked with its own `ETag`
 validator, so a fallback success never destroys the primary endpoint's
 conditional-request state.
 
 ## Security
 
-- No personal access token is required; the workflow uses `GITHUB_TOKEN`.
+- No personal access token is required; the workflows use `GITHUB_TOKEN`.
 - No token is stored in the Android app, Gradle files, this repository, or git
   history.
+- The SteadyLink write key is only ever read from the
+  `STEADYLINK_API_KEY` Actions secret or the private local key file, and is
+  sent only in the `X-API-Key` header.
+- Publisher logs redact API errors and never echo presigned upload URLs.
 - The fetch validates HTTPS and stays on `vpngate.net` hosts.
 - TLS certificate verification is never disabled.
 - The workflow only writes `servers.txt`, `servers.json` and `metadata.json`.

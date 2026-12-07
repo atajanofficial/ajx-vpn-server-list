@@ -1,8 +1,8 @@
-"""Strict validation shared by the static deployment builders.
+"""Strict validation for the published dataset.
 
-Every static host (Cloudflare Pages, Firebase Hosting) must publish exactly the
-dataset that the publisher workflow committed. This module performs the checks
-once so two builders cannot drift apart:
+The publisher workflow, the SteadyLink upload script and any remaining static
+builder must all publish exactly the dataset that was committed. This module
+performs the checks once so two consumers cannot drift apart:
 
 * ``servers.txt``, ``servers.json``, ``manifest.json`` and ``metadata.json``
   must all be present and non-empty;
