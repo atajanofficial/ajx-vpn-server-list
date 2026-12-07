@@ -75,6 +75,16 @@ class PublishWorkflowTest(unittest.TestCase):
         self.assertIn("steps.credential.outputs.configured == 'true'", self.text)
         self.assertIn("::warning", self.text)
 
+    def test_dry_run_uses_synthetic_data_first(self) -> None:
+        self.assertIn("python scripts/synthetic_publish_check.py", self.text)
+        self.assertIn("--dry-run", self.text)
+        # The synthetic check must be offline and credential-free.
+        synthetic_step = self.text.split(
+            "name: Run synthetic publication check", 1
+        )[1].split("- name:", 1)[0]
+        self.assertNotIn("secrets.", synthetic_step)
+        self.assertNotIn("STEADYLINK_API_KEY", synthetic_step)
+
 
 if __name__ == "__main__":
     unittest.main()

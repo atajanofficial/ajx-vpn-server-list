@@ -65,6 +65,12 @@ jobs:
       - name: Run parser, generator and publisher tests
         run: python -m unittest discover -s scripts -p "test_*.py" -v
 
+      # Synthetic data only: no credential, no network, no production asset.
+      # This exercises validation, no-change detection, duplicate recovery and
+      # error handling before the real dataset is considered.
+      - name: Run synthetic publication check
+        run: python scripts/synthetic_publish_check.py
+
       - name: Resolve publication mode
         id: mode
         env:

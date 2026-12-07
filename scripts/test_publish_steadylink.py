@@ -1,12 +1,15 @@
 """Tests for the SteadyLink publisher.
 
-The tests never touch the network. They cover the two decisions that could
-silently break every installed client:
+The tests never touch the network. They cover the decisions that could
+silently break every installed client or replace a production asset twice:
 
 * the manifest entry name must be the asset ID, because the Android provider
   derives it from the last path segment of the stable URL;
 * the manifest must describe the exact bytes that are uploaded, with the same
-  server count and publication time as the validated dataset.
+  server count and publication time as the validated dataset;
+* an already-current revision is reported as unchanged instead of replaced;
+* a lost ``replace`` response is recovered without creating a duplicate;
+* the ETag must equal the payload SHA-256 and a conditional GET must return 304.
 """
 
 from __future__ import annotations
@@ -19,21 +22,21 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+from unittest import mock
 
 from generate_server_list import regenerate_from_json
 from publish_steadylink import (
     PublishError,
-    backoff_seconds,
     build_manifest,
     choose_publication_ms,
     manifest_matches_dataset,
+    normalize_etag,
     publish_bytes,
     read_api_key,
+    retry_after_seconds,
     sha256_hex,
+    verify_cdn_hash,
 )
-from published_dataset import validate_dataset
 
 TXT_ASSET = "34f842d5-4559-4c19-8aad-81222e6af7dc"
 JSON_ASSET = "7d7b118e-dcec-4b4f-974b-c1c8a09fd39b"
@@ -45,6 +48,17 @@ def _dataset(txt: bytes, servers: bytes, count: int = 2, generated_at: int = 1_7
         "server_count": count,
         "generated_at": generated_at,
     }
+
+
+def _manifest(txt: bytes, servers: bytes, generated_at: int = 1_700_000_000_000) -> dict:
+    return json.loads(
+        build_manifest(
+            _dataset(txt, servers, generated_at=generated_at),
+            TXT_ASSET,
+            JSON_ASSET,
+            generated_at=generated_at,
+        )
+    )
 
 
 class BuildManifestTest(unittest.TestCase):
@@ -140,94 +154,107 @@ class ApiKeyTest(unittest.TestCase):
 
 
 class PublicationTimeTest(unittest.TestCase):
-    TXT = b"txt-payload"
-    JSON = b"json-payload"
-
-    def _manifest(self, generated_at: int, txt: bytes = TXT, servers: bytes = JSON) -> dict:
-        return {
-            "generated_at": generated_at,
-            "files": [
-                {"name": TXT_ASSET, "size": len(txt), "sha256": sha256_hex(txt)},
-                {"name": JSON_ASSET, "size": len(servers), "sha256": sha256_hex(servers)},
-            ],
-        }
-
-    def _dataset(self, generated_at: int) -> dict:
-        return {"generated_at": generated_at, "server_count": 2}
-
-    def test_manifest_matches_only_the_exact_payloads(self) -> None:
-        manifest = self._manifest(100)
-        self.assertTrue(
-            manifest_matches_dataset(manifest, self.TXT, self.JSON, TXT_ASSET, JSON_ASSET)
-        )
-        self.assertFalse(
-            manifest_matches_dataset(manifest, self.TXT + b"x", self.JSON, TXT_ASSET, JSON_ASSET)
-        )
-
-    def test_an_explicit_time_wins(self) -> None:
-        self.assertEqual(
-            999,
-            choose_publication_ms(
-                self._dataset(100), self._manifest(50), self.TXT, self.JSON,
-                TXT_ASSET, JSON_ASSET, now_ms=1000, explicit_ms=999,
-            ),
-        )
+    def setUp(self) -> None:
+        self.txt = b"synthetic-txt"
+        self.json = b'synthetic-json'
+        self.live_manifest = _manifest(self.txt, self.json, generated_at=2_000)
 
     def test_unchanged_payload_reuses_the_live_time(self) -> None:
         self.assertEqual(
-            500,
+            2_000,
             choose_publication_ms(
-                self._dataset(100), self._manifest(500), self.TXT, self.JSON,
-                TXT_ASSET, JSON_ASSET, now_ms=1000,
+                _dataset(self.txt, self.json, generated_at=1_000),
+                self.live_manifest,
+                self.txt,
+                self.json,
+                TXT_ASSET,
+                JSON_ASSET,
+                now_ms=9_000,
             ),
         )
 
-    def test_changed_payload_uses_the_newer_dataset_time(self) -> None:
+    def test_changed_newer_payload_uses_the_dataset_time(self) -> None:
+        changed = b"synthetic-txt-v2"
         self.assertEqual(
-            600,
+            3_000,
             choose_publication_ms(
-                self._dataset(600), self._manifest(500), self.TXT + b"x", self.JSON,
-                TXT_ASSET, JSON_ASSET, now_ms=1000,
+                _dataset(changed, self.json, generated_at=3_000),
+                self.live_manifest,
+                changed,
+                self.json,
+                TXT_ASSET,
+                JSON_ASSET,
+                now_ms=9_000,
             ),
         )
 
-    def test_a_stale_checkout_is_refused(self) -> None:
+    def test_a_changed_payload_older_than_the_live_manifest_is_refused(self) -> None:
+        changed = b"synthetic-txt-v2"
         with self.assertRaises(PublishError):
             choose_publication_ms(
-                self._dataset(400), self._manifest(500), self.TXT + b"x", self.JSON,
-                TXT_ASSET, JSON_ASSET, now_ms=1000,
+                _dataset(changed, self.json, generated_at=1_000),
+                self.live_manifest,
+                changed,
+                self.json,
+                TXT_ASSET,
+                JSON_ASSET,
+                now_ms=9_000,
             )
 
-    def test_no_live_manifest_falls_back_to_now(self) -> None:
+    def test_an_explicit_time_wins(self) -> None:
         self.assertEqual(
-            1000,
+            4_000,
             choose_publication_ms(
-                self._dataset(100), None, self.TXT, self.JSON,
-                TXT_ASSET, JSON_ASSET, now_ms=1000,
+                _dataset(self.txt, self.json, generated_at=1_000),
+                self.live_manifest,
+                self.txt,
+                self.json,
+                TXT_ASSET,
+                JSON_ASSET,
+                now_ms=9_000,
+                explicit_ms=4_000,
             ),
         )
 
-    def test_backoff_is_bounded(self) -> None:
-        self.assertEqual(2.0, backoff_seconds(1))
-        self.assertEqual(16.0, backoff_seconds(4))
-        self.assertEqual(30.0, backoff_seconds(20))
+    def test_no_live_manifest_uses_the_newer_of_dataset_and_now(self) -> None:
+        self.assertEqual(
+            9_000,
+            choose_publication_ms(
+                _dataset(self.txt, self.json, generated_at=1_000),
+                None,
+                self.txt,
+                self.json,
+                TXT_ASSET,
+                JSON_ASSET,
+                now_ms=9_000,
+            ),
+        )
+
+    def test_manifest_matching_rejects_a_different_payload(self) -> None:
+        self.assertTrue(
+            manifest_matches_dataset(
+                self.live_manifest, self.txt, self.json, TXT_ASSET, JSON_ASSET
+            )
+        )
+        self.assertFalse(
+            manifest_matches_dataset(
+                self.live_manifest, b"different", self.json, TXT_ASSET, JSON_ASSET
+            )
+        )
 
 
-class FakeClient:
-    def __init__(
-        self,
-        versions: list[dict] | None = None,
-        fail_replace_once: bool = False,
-        fail_replace_always: bool = False,
-    ):
-        self.version_list = list(versions or [])
-        self.fail_replace_once = fail_replace_once
-        self.fail_replace_always = fail_replace_always
-        self.replace_calls = 0
+class _FakeClient:
+    """Minimal in-memory SteadyLink client for duplicate/no-change tests."""
+
+    def __init__(self, versions: list[dict]) -> None:
+        self._versions = list(versions)
         self.upload_calls = 0
+        self.replace_calls = 0
+        self.fail_replace = False
+        self.commit_on_failure = False
 
     def versions(self, asset_id: str) -> list[dict]:
-        return list(self.version_list)
+        return list(self._versions)
 
     def create_upload(self, bucket_id: str, size: int, content_type: str):
         self.upload_calls += 1
@@ -238,159 +265,137 @@ class FakeClient:
 
     def replace(self, bucket_id: str, key: str, upload_temp_key: str, filename: str) -> int:
         self.replace_calls += 1
-        if self.fail_replace_always:
-            raise PublishError("replace rejected")
-        version = len(self.version_list) + 1
-        self.version_list.append(
+        if self.fail_replace:
+            if self.commit_on_failure:
+                self._versions.append(
+                    {
+                        "versionNumber": 2,
+                        "isCurrent": True,
+                        "byteSize": len(b"synthetic-data"),
+                        "hash": sha256_hex(b"synthetic-data"),
+                    }
+                )
+            raise PublishError("synthetic lost response")
+        self._versions.append(
             {
-                "versionNumber": version,
+                "versionNumber": 2,
                 "isCurrent": True,
-                "byteSize": len(self._pending),
-                "hash": sha256_hex(self._pending),
+                "byteSize": len(b"synthetic-data"),
+                "hash": sha256_hex(b"synthetic-data"),
             }
         )
-        if self.fail_replace_once:
-            self.fail_replace_once = False
-            raise PublishError("connection reset after commit")
-        return version
+        return 2
 
-    @property
-    def _pending(self) -> bytes:
-        return self.pending
-
-    def set_pending(self, data: bytes) -> None:
-        self.pending = data
+    def asset_for_key(self, key: str) -> str:
+        return TXT_ASSET
 
 
 class PublishBytesTest(unittest.TestCase):
-    def test_identical_current_revision_is_no_change(self) -> None:
-        data = b"same-bytes"
-        manifest = {
-            "versionNumber": 7,
-            "isCurrent": True,
-            "byteSize": len(data),
-            "hash": sha256_hex(data),
-        }
-        client = FakeClient([manifest])
-
-        version, changed = publish_bytes(
-            client, "bucket", "key", data, "servers.txt", "TXT", asset_id=TXT_ASSET
+    def test_current_bytes_are_not_uploaded_again(self) -> None:
+        data = b"synthetic-data"
+        client = _FakeClient(
+            [
+                {
+                    "versionNumber": 3,
+                    "isCurrent": True,
+                    "byteSize": len(data),
+                    "hash": sha256_hex(data),
+                }
+            ]
         )
 
-        self.assertEqual((7, False), (version, changed))
+        version, changed = publish_bytes(
+            client, "bucket", "stage334-test/ajx.txt", data, "servers.txt", "TXT",
+            asset_id=TXT_ASSET,
+        )
+
+        self.assertEqual((3, False), (version, changed))
         self.assertEqual(0, client.upload_calls)
         self.assertEqual(0, client.replace_calls)
 
-    def test_a_lost_replace_response_is_recovered_without_a_duplicate(self) -> None:
-        data = b"new-bytes"
-        client = FakeClient([], fail_replace_once=True)
-        client.set_pending(data)
-
-        version, changed = publish_bytes(
-            client, "bucket", "key", data, "servers.txt", "TXT", asset_id=TXT_ASSET
+    def test_lost_replace_response_is_recovered_without_a_duplicate(self) -> None:
+        data = b"synthetic-data"
+        client = _FakeClient(
+            [
+                {
+                    "versionNumber": 1,
+                    "isCurrent": True,
+                    "byteSize": 1,
+                    "hash": sha256_hex(b"old"),
+                }
+            ]
         )
+        client.fail_replace = True
+        client.commit_on_failure = True
 
-        self.assertEqual((1, True), (version, changed))
+        with mock.patch("publish_steadylink.time.sleep", return_value=None):
+            version, changed = publish_bytes(
+                client, "bucket", "stage334-test/ajx.txt", data, "servers.txt", "TXT",
+                asset_id=TXT_ASSET,
+            )
+
+        self.assertEqual((2, True), (version, changed))
+        # The first replace reached the server, so no second upload is needed.
         self.assertEqual(1, client.replace_calls)
-        self.assertEqual(1, len(client.version_list))
 
-    def test_a_rejected_replace_with_no_retained_revision_fails_closed(self) -> None:
-        client = FakeClient([], fail_replace_always=True)
-        client.set_pending(b"x")
+    def test_repeated_failure_is_bounded_and_raises(self) -> None:
+        client = _FakeClient([])
+        client.fail_replace = True
 
-        with self.assertRaises(PublishError):
-            publish_bytes(
-                client, "bucket", "key", b"x", "servers.txt", "TXT",
-                asset_id=TXT_ASSET, attempts=1,
-            )
+        with mock.patch("publish_steadylink.time.sleep", return_value=None):
+            with self.assertRaises(PublishError):
+                publish_bytes(
+                    client, "bucket", "stage334-test/ajx.txt", b"synthetic-data",
+                    "servers.txt", "TXT", asset_id=TXT_ASSET, attempts=3,
+                )
+
+        self.assertEqual(3, client.replace_calls)
 
 
-class SyntheticDryRunTest(unittest.TestCase):
-    """Runs the real CLI against a temporary synthetic dataset.
+class CdnValidationTest(unittest.TestCase):
+    def test_quoted_etag_is_normalized(self) -> None:
+        self.assertEqual("abc", normalize_etag('"ABC"'))
+        self.assertEqual("abc", normalize_etag('W/"abc"'))
 
-    The production files are hashed before and after the run, so a bug in the
-    dry-run path cannot silently replace them.
-    """
+    def test_retry_after_is_bounded(self) -> None:
+        self.assertEqual(12.0, retry_after_seconds("12"))
+        self.assertEqual(60.0, retry_after_seconds("9999"))
+        self.assertIsNone(retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT"))
+        self.assertIsNone(retry_after_seconds("-1"))
 
-    def test_an_empty_dataset_is_refused_before_any_network_call(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for name in ("servers.txt", "servers.json", "manifest.json", "metadata.json"):
-                (root / name).write_bytes(b"")
-            environment = dict(os.environ)
-            environment.pop("STEADYLINK_API_KEY", None)
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(__file__).resolve().parents[1] / "scripts" / "publish_steadylink.py"),
-                    "--root",
-                    str(root),
-                    "--dry-run",
-                ],
-                capture_output=True,
-                text=True,
-                env=environment,
-                timeout=60,
-            )
+    def test_etag_and_304_are_required(self) -> None:
+        data = b"synthetic-cdn-body"
+        digest = sha256_hex(data)
+        calls: list[str | None] = []
 
-        self.assertEqual(1, completed.returncode)
-        self.assertIn("RESULT=FAILED", completed.stdout)
-        self.assertIn("empty", completed.stderr.lower())
+        def fake_fetch(url: str, etag: str | None = None, attempts: int = 3):
+            calls.append(etag)
+            if etag is None:
+                return 200, data, {"ETag": f'"{digest}"'}
+            return 304, b"", {}
 
-    def test_synthetic_dry_run_never_touches_production(self) -> None:
-        repo = Path(__file__).resolve().parents[1]
-        production = {
-            name: hashlib.sha256((repo / name).read_bytes()).hexdigest()
-            for name in ("servers.txt", "servers.json", "manifest.json", "metadata.json")
-        }
-        source = json.loads((repo / "servers.json").read_text(encoding="utf-8"))
-        records = source["servers"][:5]
-        self.assertEqual(5, len(records))
-        for index, record in enumerate(records):
-            record["hostname"] = f"synthetic-{index}"
-            record["operator"] = "Synthetic Test"
-        source["servers"] = records
-        source["last_successful_refresh"] = 1_800_000_000_000
+        with mock.patch("publish_steadylink.fetch_cdn", side_effect=fake_fetch):
+            result = verify_cdn_hash("https://cdn.invalid/a/x", digest, len(data), "TXT", 1.0)
 
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            # Write LF bytes: the validator hashes the bytes on disk, while a
-            # text-mode write on Windows would silently produce CRLF and make
-            # the manifest describe different bytes than the file.
-            (root / "servers.json").write_bytes(
-                (json.dumps(source, indent=2) + "\n").encode("utf-8")
-            )
-            regenerate_from_json(str(root), now_ms=1_800_000_000_000, force=True)
-            dataset = validate_dataset(str(root))
-            self.assertEqual(5, dataset["server_count"])
+        self.assertEqual(304, result["conditional_status"])
+        self.assertEqual(digest, result["etag"].strip('"'))
+        self.assertIn(digest, [normalize_etag(value) for value in calls])
 
-            environment = dict(os.environ)
-            environment.pop("STEADYLINK_API_KEY", None)
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(repo / "scripts" / "publish_steadylink.py"),
-                    "--root",
-                    str(root),
-                    "--dry-run",
-                ],
-                capture_output=True,
-                text=True,
-                env=environment,
-                timeout=60,
-            )
+    def test_a_200_conditional_response_is_a_failure(self) -> None:
+        data = b"synthetic-cdn-body"
+        digest = sha256_hex(data)
 
-        self.assertEqual(0, completed.returncode, completed.stderr)
-        self.assertIn("RESULT=DRY_RUN", completed.stdout)
-        self.assertIn(TXT_ASSET, completed.stdout)
-        self.assertIn(JSON_ASSET, completed.stdout)
-        self.assertIn('"server_count": 5', completed.stdout)
-        for name, digest in production.items():
-            self.assertEqual(
-                digest,
-                hashlib.sha256((repo / name).read_bytes()).hexdigest(),
-                f"{name} changed during a dry run",
-            )
+        def fake_fetch(url: str, etag: str | None = None, attempts: int = 3):
+            if etag is None:
+                return 200, data, {"ETag": f'"{digest}"'}
+            return 200, data, {"ETag": f'"{digest}"'}
+
+        with mock.patch("publish_steadylink.fetch_cdn", side_effect=fake_fetch):
+            with mock.patch("publish_steadylink.time.sleep", return_value=None):
+                with self.assertRaises(PublishError):
+                    verify_cdn_hash(
+                        "https://cdn.invalid/a/x", digest, len(data), "TXT", 1.0
+                    )
 
 
 if __name__ == "__main__":

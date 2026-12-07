@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -69,6 +70,36 @@ def utc_now() -> str:
 def backoff_seconds(attempt: int) -> float:
     """Bounded exponential backoff: 2s, 4s, 8s, ... capped at 30s."""
     return min(30.0, 2.0 ** max(1, attempt))
+
+
+def retry_after_seconds(value: str | None) -> float | None:
+    """Parse a bounded ``Retry-After`` value; ignore HTTP dates.
+
+    The API currently returns an integer number of seconds. A date form is not
+    interpreted because a mis-parsed clock must never make a retry wait for
+    hours. Anything outside 0..60 seconds is replaced by our own backoff.
+    """
+
+    if not value:
+        return None
+    try:
+        seconds = float(value.strip())
+    except (TypeError, ValueError):
+        return None
+    if seconds < 0:
+        return None
+    return min(60.0, seconds)
+
+
+def normalize_etag(value: str | None) -> str:
+    """Return a strong ETag value without quotes or the weak prefix."""
+
+    if not value:
+        return ""
+    etag = value.strip()
+    if etag[:2].lower() == "w/":
+        etag = etag[2:].strip()
+    return etag.strip('"').strip().lower()
 
 
 def write_summary(lines: list[str]) -> None:
@@ -275,18 +306,28 @@ class SteadyLinkClient:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     return response.status, response.read(MAX_JSON_BYTES)
             except urllib.error.HTTPError as error:
-                detail = error.read(MAX_JSON_BYTES).decode("utf-8", "replace")
+                try:
+                    detail = error.read(MAX_JSON_BYTES).decode("utf-8", "replace")
+                except (http.client.IncompleteRead, OSError):
+                    detail = ""
                 detail = detail.replace(self.api_key, "<redacted>")
                 if error.code in (429, 500, 502, 503, 504) and attempt < retries:
                     last_error = PublishError(
                         f"{method} {path} failed with HTTP {error.code}: {detail[:200]}"
                     )
-                    time.sleep(backoff_seconds(attempt))
+                    wait = retry_after_seconds(error.headers.get("Retry-After"))
+                    time.sleep(wait if wait is not None else backoff_seconds(attempt))
                     continue
                 raise PublishError(
                     f"{method} {path} failed with HTTP {error.code}: {detail[:400]}"
                 ) from error
-            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as error:
+            except (
+                urllib.error.URLError,
+                http.client.IncompleteRead,
+                ConnectionError,
+                TimeoutError,
+                OSError,
+            ) as error:
                 reason = getattr(error, "reason", error)
                 last_error = PublishError(f"{method} {path} failed: {reason}")
                 if attempt < retries:
@@ -295,13 +336,22 @@ class SteadyLinkClient:
                 raise last_error from error
         raise last_error or PublishError(f"{method} {path} failed")
 
+    @staticmethod
+    def _json_document(status: int, payload: bytes, label: str) -> object:
+        if status != 200:
+            raise PublishError(f"{label} returned HTTP {status}")
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise PublishError(f"{label} returned invalid JSON") from error
+
     def list_objects(self) -> list[dict]:
         status, payload = self._request(
             "GET", "/api/assets/objects", {"limit": "1000"}
         )
-        if status != 200:
-            raise PublishError(f"object listing returned HTTP {status}")
-        document = json.loads(payload.decode("utf-8"))
+        document = self._json_document(status, payload, "object listing")
+        if not isinstance(document, dict):
+            raise PublishError("the object listing has an unexpected shape")
         items = document.get("items")
         if not isinstance(items, list):
             raise PublishError("the object listing has an unexpected shape")
@@ -329,9 +379,9 @@ class SteadyLinkClient:
             f"/api/assets/{bucket_id}/objects/upload-temp",
             {"size": str(size), "content_type": content_type},
         )
-        if status != 200:
-            raise PublishError(f"upload-temp returned HTTP {status}")
-        document = json.loads(payload.decode("utf-8"))
+        document = self._json_document(status, payload, "upload-temp")
+        if not isinstance(document, dict):
+            raise PublishError("upload-temp returned an unexpected shape")
         upload_url = document.get("uploadUrl")
         temp_key = document.get("tempKey")
         if not isinstance(upload_url, str) or not isinstance(temp_key, str):
@@ -374,9 +424,9 @@ class SteadyLinkClient:
             },
             retries=1,
         )
-        if status != 200:
-            raise PublishError(f"replace returned HTTP {status}")
-        document = json.loads(payload.decode("utf-8"))
+        document = self._json_document(status, payload, "replace")
+        if not isinstance(document, dict):
+            raise PublishError("replace returned an unexpected shape")
         version = document.get("version")
         if not isinstance(version, int) or version <= 0:
             raise PublishError("replace returned no revision number")
@@ -386,9 +436,7 @@ class SteadyLinkClient:
         status, payload = self._request(
             "GET", f"/api/assets/{asset_id}/versions"
         )
-        if status != 200:
-            raise PublishError(f"revision listing returned HTTP {status}")
-        document = json.loads(payload.decode("utf-8"))
+        document = self._json_document(status, payload, "revision listing")
         if not isinstance(document, list):
             raise PublishError("the revision listing has an unexpected shape")
         return document
@@ -496,7 +544,9 @@ def publish_bytes(
     raise PublishError(f"{label} publication failed: {last_error}")
 
 
-def fetch_cdn(url: str, etag: str | None = None) -> tuple[int, bytes, dict]:
+def fetch_cdn(
+    url: str, etag: str | None = None, attempts: int = 3
+) -> tuple[int, bytes, dict]:
     headers = {
         "Accept": "text/plain, application/json",
         # Cloudflare-fronted CDNs reject the default ``Python-urllib`` agent
@@ -506,20 +556,38 @@ def fetch_cdn(url: str, etag: str | None = None) -> tuple[int, bytes, dict]:
     }
     if etag:
         headers["If-None-Match"] = etag
-    request = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            return response.status, response.read(), dict(response.headers)
-    except urllib.error.HTTPError as error:
-        # An error page may be truncated mid-stream; the status is still the
-        # useful part, so never let a short body mask it.
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        request = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            body = error.read()
-        except Exception:
-            body = b""
-        return error.code, body, dict(error.headers)
-    except urllib.error.URLError as error:
-        raise PublishError(f"CDN verification failed: {error.reason}") from error
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return response.status, response.read(), dict(response.headers)
+        except urllib.error.HTTPError as error:
+            # An error page may be truncated mid-stream; the status is still the
+            # useful part, so never let a short body mask it.
+            try:
+                body = error.read()
+            except Exception:
+                body = b""
+            return error.code, body, dict(error.headers)
+        except (
+            urllib.error.URLError,
+            http.client.IncompleteRead,
+            ConnectionError,
+            TimeoutError,
+            OSError,
+        ) as error:
+            # A large body can be truncated by an edge or a flaky connection.
+            # The caller's verification loop must see the error, not a crash.
+            last_error = error
+            if attempt < attempts:
+                time.sleep(backoff_seconds(attempt))
+                continue
+    if isinstance(last_error, urllib.error.URLError):
+        raise PublishError(
+            f"CDN verification failed: {last_error.reason}"
+        ) from last_error
+    raise PublishError(f"CDN verification failed: {last_error}") from last_error
 
 
 def fetch_live_manifest(cdn_url: str, timeout_seconds: float = 120.0) -> dict | None:
@@ -593,7 +661,26 @@ def verify_cdn_hash(
         actual = sha256_hex(body)
         if actual == expected_sha.lower() and len(body) == expected_size:
             etag = headers.get("ETag") or headers.get("etag")
-            conditional_status, _, _ = fetch_cdn(cdn_url, etag)
+            if not etag:
+                last = "the response has no ETag validator"
+                time.sleep(backoff_seconds(attempt))
+                continue
+            if normalize_etag(etag) != expected_sha.lower():
+                last = f"ETag {etag!r} does not equal sha256 {expected_sha}"
+                time.sleep(backoff_seconds(attempt))
+                continue
+            conditional_status = 0
+            for validator_attempt in range(1, 4):
+                conditional_status, _, _ = fetch_cdn(cdn_url, etag)
+                if conditional_status == 304:
+                    break
+                if validator_attempt < 3:
+                    time.sleep(backoff_seconds(validator_attempt))
+            if conditional_status != 304:
+                raise PublishError(
+                    f"CDN verification failed for {expected_version_label}: "
+                    f"conditional GET returned HTTP {conditional_status}, expected 304"
+                )
             print(
                 f"VERIFIED {expected_version_label}: bytes={len(body)} "
                 f"sha256={actual} etag={etag} conditional={conditional_status}",
