@@ -1,19 +1,19 @@
 {
   "manifest_version": 1,
   "list_format_version": 2,
-  "generated_at": 1797579841021,
-  "server_count": 100,
+  "generated_at": 1797604320323,
+  "server_count": 97,
   "primary_format": "servers.txt",
   "files": [
     {
       "name": "servers.txt",
-      "size": 1353257,
-      "sha256": "027fd453c00d0bf168fd573687f7d0aa9ef5572b4cc312af2856299c17104c7d"
+      "size": 1312706,
+      "sha256": "8fad236a50f3ca2b40c514804727766592d1d74a31e77f862daec5057f67d8ee"
     },
     {
       "name": "servers.json",
-      "size": 1407163,
-      "sha256": "4e046efb5c371621be85e677d4994c7164c7a8be14af352162f88bc9de446b02"
+      "size": 1364989,
+      "sha256": "4910917aaf6863360c5137ae598839fdb76ec6e46fa6faddfef4e3ae66f8b162"
     }
   ]
 }
