@@ -4,19 +4,19 @@
   "source": {
     "name": "VPN Gate",
     "url": "https://www.vpngate.net/api/iphone/",
-    "retrieved_at": 1798667100256
+    "retrieved_at": 1798682616319
   },
-  "generated_at": 1798667100256,
-  "last_changed_at": 1798667100256,
-  "server_count": 97,
+  "generated_at": 1798682616319,
+  "last_changed_at": 1798682616319,
+  "server_count": 96,
   "protocol_counts": {
-    "tcp": 85,
-    "udp": 12
+    "tcp": 87,
+    "udp": 9
   },
   "validation_counts": {
-    "DISCOVERED": 97
+    "DISCOVERED": 96
   },
-  "content_hash": "ab9e66f0e12a01ac434f988d5d17948776be243f9d345a8fc56c5ead3de983e5",
+  "content_hash": "35b14cfa80b44922f339d75fdf3b4520657bee71913cf3a008f0411c3dbbb9fd",
   "published_files": [
     "servers.txt",
     "servers.json"
@@ -25,22 +25,22 @@
   "compatibility_format": "servers.json",
   "file_hashes": {
     "servers.txt": {
-      "size": 1312688,
-      "sha256": "24a882ceec058a0c00fe0abb3c5cf4c9cd9653ee811ede30a9a5390a53a2af9c"
+      "size": 1299355,
+      "sha256": "0fa03580119500a7aa21f2b0a853c82fa120ddb7f2dc46517da980ccc0451860"
     },
     "servers.json": {
-      "size": 1364971,
-      "sha256": "795b4ec29e5676c374922d114d95d3c92f2d33852cea57b4f56d3828d15a9d43"
+      "size": 1351097,
+      "sha256": "fed905b222da3dc074adc1147a7817aec9274dfabc9c8a41e0fc29bd915ca595"
     }
   },
   "manifest": {
     "file": "manifest.json",
     "signature_file": "manifest.sig",
-    "sha256": "080439386cc141ed78c108295b10618ecd9548e073bf8c4bae6db08824b38fc0"
+    "sha256": "6f0735e949ab17884824dbeca240f6d924ad5078864f03f314d401c45ae35e8c"
   },
   "parse_stats": {
-    "source_rows": 97,
-    "accepted": 97,
+    "source_rows": 96,
+    "accepted": 96,
     "skipped_invalid": 0,
     "skipped_duplicate": 0,
     "rejection_reasons": {}
